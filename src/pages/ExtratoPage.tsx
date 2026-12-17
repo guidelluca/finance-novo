@@ -18,6 +18,7 @@ import { readAccounts } from '@/lib/accounts'
 import { PENDING_TAG } from '@/lib/openFinance'
 import { countModeOf, setCountMode, type CountMode } from '@/lib/countOverride'
 import { learnRules } from '@/lib/learnRules'
+import { createCategory, findSimilar, moveToCategory, type SimilarTx } from '@/lib/categoryLearning'
 import { identifyMerchant, pickCategoryId } from '@/lib/merchantIdentify'
 import { issueId, shiftMonth, type ExcludedReason } from '@/lib/monthConsolidation'
 import { suggestCategoryId } from '@/lib/rulesEngine'
@@ -208,6 +209,7 @@ export function ExtratoPage() {
       return
     }
     setTxs((list) => list.map((x) => (x.id === t.id ? { ...x, category_id: categoryId } : x)))
+    if (categoryId) void offerSimilar(t.description_raw, categoryId, t.id)
     if (categoryId && withRule && user) {
       const key = identifyMerchant(t.description_raw).ruleKey
       const n = await learnRules(user.id, [{ key, categoryId }])
@@ -266,6 +268,7 @@ export function ExtratoPage() {
     if (edit.categoryId && edit.categoryId !== t.category_id && learn && user) {
       await learnRules(user.id, [{ key: identifyMerchant(edit.description).ruleKey, categoryId: edit.categoryId }])
     }
+    if (edit.categoryId && edit.categoryId !== t.category_id) void offerSimilar(edit.description, edit.categoryId, t.id)
     if (user && edit.count !== countModeOf(user, t.id)) {
       try {
         await setCountMode(user, t.id, edit.count)
@@ -384,6 +387,33 @@ export function ExtratoPage() {
     ...(dupCount > 0 || chip === 'dup' ? [{ id: 'dup' as const, label: `Repetidas? · ${dupCount}` }] : []),
   ]
 
+  const [newCat, setNewCat] = useState<{ name: string; parentId: string; apply: (id: string) => void } | null>(null)
+  const createInline = async () => {
+    if (!user || !newCat?.name.trim()) return
+    try {
+      const c = await createCategory(user.id, newCat.name, newCat.parentId || null)
+      setCategories((list) => [...list, c])
+      newCat.apply(c.id)
+      setNewCat(null)
+    } catch (e) {
+      setError((e as Error).message)
+    }
+  }
+  // mudou a categoria: oferece levar junto os outros gastos da mesma loja
+  const [similarOffer, setSimilarOffer] = useState<{ categoryId: string; rows: SimilarTx[]; merchant: string } | null>(null)
+  const offerSimilar = async (description: string, categoryId: string, excludeId: string) => {
+    if (!user) return
+    const rows = await findSimilar(user.id, { description, categoryId, excludeId }).catch(() => [])
+    if (rows.length) setSimilarOffer({ categoryId, rows, merchant: identifyMerchant(description).name })
+  }
+  const applySimilar = async () => {
+    if (!similarOffer) return
+    const n = await moveToCategory(similarOffer.rows.map((r) => r.id), similarOffer.categoryId)
+    setNotice(`${n} gasto(s) de ${similarOffer.merchant} movido(s) para ${catName.get(similarOffer.categoryId) ?? 'a categoria'}.`)
+    setSimilarOffer(null)
+    reloadAll()
+  }
+
   const accountOptions = useMemo(
     () => [...new Set([...readAccounts(user).map((a) => a.name), ...txs.map((t) => t.account).filter((a): a is string => Boolean(a))])].sort((a, b) => a.localeCompare(b, 'pt-BR')),
     [user, txs],
@@ -433,8 +463,19 @@ export function ExtratoPage() {
       </datalist>
       <label className="block">
         <span className={lbl}>Categoria</span>
-        <select value={f.categoryId} onChange={(e) => set({ ...f, categoryId: e.target.value })} className={inp}>
+        <select
+          value={f.categoryId}
+          onChange={(e) => {
+            if (e.target.value === '__nova__') {
+              setNewCat({ name: '', parentId: '', apply: (id) => set({ ...f, categoryId: id }) })
+              return
+            }
+            set({ ...f, categoryId: e.target.value })
+          }}
+          className={inp}
+        >
           <option value="">Categoria automática</option>
+          <option value="__nova__">+ Nova categoria…</option>
           {[...categories].sort((x, y) => catLabel(x).localeCompare(catLabel(y), 'pt-BR')).map((c) => (
             <option key={c.id} value={c.id}>
               {catLabel(c)}
@@ -442,6 +483,35 @@ export function ExtratoPage() {
           ))}
         </select>
       </label>
+      {newCat ? (
+        <div className="space-y-2 rounded-xl border border-dashed border-border p-2.5">
+          <input
+            autoFocus
+            value={newCat.name}
+            onChange={(e) => setNewCat({ ...newCat, name: e.target.value })}
+            placeholder="Nome da nova categoria"
+            className={inp}
+          />
+          <select value={newCat.parentId} onChange={(e) => setNewCat({ ...newCat, parentId: e.target.value })} className={inp}>
+            <option value="">Categoria principal</option>
+            {categories
+              .filter((c) => !c.parent_id)
+              .map((c) => (
+                <option key={c.id} value={c.id}>
+                  Subcategoria de {c.name}
+                </option>
+              ))}
+          </select>
+          <div className="flex gap-2">
+            <Button type="button" size="sm" onClick={() => void createInline()}>
+              Criar e usar
+            </Button>
+            <Button type="button" size="sm" variant="ghost" onClick={() => setNewCat(null)}>
+              Cancelar
+            </Button>
+          </div>
+        </div>
+      ) : null}
       {showCount ? (
       <div>
         <span className={lbl}>Nos totais do mês</span>
@@ -549,6 +619,23 @@ export function ExtratoPage() {
           <span className="flex-1">{notice}</span>
           <button type="button" aria-label="Fechar" onClick={() => setNotice(null)}><X className="size-4" /></button>
         </p>
+      ) : null}
+
+      {similarOffer ? (
+        <section className="space-y-2 rounded-2xl border border-border bg-surface p-3 text-sm" role="status">
+          <p>
+            Tem mais <b>{similarOffer.rows.length}</b> gasto(s) de <b>{similarOffer.merchant}</b> em outra categoria. Mover para{' '}
+            <b>{catName.get(similarOffer.categoryId) ?? 'a nova categoria'}</b> também?
+          </p>
+          <div className="flex gap-2">
+            <Button size="sm" onClick={() => void applySimilar()}>
+              Mover {similarOffer.rows.length}
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => setSimilarOffer(null)}>
+              Só este
+            </Button>
+          </div>
+        </section>
       ) : null}
 
       {adding ? (

@@ -82,6 +82,9 @@ export function suggestCategory(
   const learned = usable.filter((r) => r.priority >= LEARNED_PRIORITY)
   const general = usable.filter((r) => r.priority < LEARNED_PRIORITY)
   t = { ...t, description: stripWallet(t.description) || t.description }
+  // palavras-chave que você escreveu na categoria vêm antes de tudo
+  const r0 = suggestCategoryId(t.description, learned.filter((r) => r.priority >= 200))
+  if (r0) return { categoryId: r0, source: 'regra' }
   const m = identifyMerchant(t.description)
   const r2 = pickCategoryId(m.categories, ctx.categories)
   // estabelecimento reconhecido (Uber, 99, iFood, farmácia…): só uma regra sua que cita esse nome passa por cima.
